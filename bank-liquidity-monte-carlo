@@ -1,0 +1,538 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.special import betaincinv
+from scipy.stats import norm
+
+# ============================================================
+# 1. ИСХОДНЫЕ ДАННЫЕ
+# ============================================================
+
+print("Инициализация модели...")
+
+# Начальный запас ликвидности, тыс. BYN
+initial_liquidity_buffer = 2336048 + 549731
+
+# Депозиты на конец 2025 года, тыс. BYN
+dep_corp_curr = 2047842
+dep_corp_time = 1273582
+dep_retail_curr = 2700962
+dep_retail_time = 1047229
+
+# Общий объем депозитов
+total_deposits = (
+    dep_corp_curr
+    + dep_corp_time
+    + dep_retail_curr
+    + dep_retail_time
+)
+
+# Доли категорий в общем объеме депозитов
+w_corp_curr = dep_corp_curr / total_deposits
+w_corp_time = dep_corp_time / total_deposits
+w_retail_curr = dep_retail_curr / total_deposits
+w_retail_time = dep_retail_time / total_deposits
+
+# Денежный поток по процентам и комиссиям за 2023–2025 годы
+net_op_flow_annual = np.array([
+    735818,
+    572616,
+    427443
+])
+
+# Параметры месячного денежного потока
+mean_op_flow_monthly = np.mean(net_op_flow_annual) / 12
+std_op_flow_monthly = (
+    np.std(net_op_flow_annual, ddof=1) / np.sqrt(12)
+)
+
+# Средние доли оттока депозитов в базовом сценарии
+m_corp_curr = 2/(2+6)
+m_corp_time = 1/(1+30)
+m_retail_curr =1.5/(1.5+15)
+m_retail_time = 1/(1+30)
+
+# Количество симуляций
+num_simulations = 30000
+
+# Фиксированные параметры концентрации Beta
+phi = 10.0
+
+print(f"Общий объем депозитов: {total_deposits:,.0f} тыс. BYN")
+print(f"Начальный запас ликвидности: {initial_liquidity_buffer:,.0f} тыс. BYN")
+
+
+# ============================================================
+# 2. БАЗОВЫЙ СЦЕНАРИЙ
+# ============================================================
+
+rng_base = np.random.default_rng(42)
+
+# Моделирование оттока по каждой категории депозитов
+out_corp_curr = (
+    dep_corp_curr * rng_base.beta(2, 6, num_simulations)
+)
+
+out_corp_time = (
+    dep_corp_time * rng_base.beta(1, 30, num_simulations)
+)
+
+out_retail_curr = (
+    dep_retail_curr * rng_base.beta(1.5, 15, num_simulations)
+)
+
+out_retail_time = (
+    dep_retail_time * rng_base.beta(1, 30, num_simulations)
+)
+
+# Общий отток депозитов
+total_outflows = (
+    out_corp_curr
+    + out_corp_time
+    + out_retail_curr
+    + out_retail_time
+)
+
+# Моделирование денежного потока
+sim_op_flow = rng_base.normal(
+    mean_op_flow_monthly,
+    std_op_flow_monthly,
+    num_simulations
+)
+
+# Конечный остаток ликвидности
+final_liquidity = (
+    initial_liquidity_buffer
+    + sim_op_flow
+    - total_outflows
+)
+
+# Расчет показателей базового сценария
+mean_outflow = np.mean(total_outflows)
+mean_liquidity = np.mean(final_liquidity)
+
+lar_95 = np.percentile(final_liquidity, 5)
+lar_99 = np.percentile(final_liquidity, 1)
+
+deficit_count = np.sum(final_liquidity < 0)
+prob_deficit = np.mean(final_liquidity < 0) * 100
+
+print("\n--- БАЗОВЫЙ СЦЕНАРИЙ ---")
+
+print(f"Средний отток: {mean_outflow:,.0f} тыс. BYN")
+print(f"Средний остаток ликвидности: {mean_liquidity:,.0f} тыс. BYN")
+print(f"LaR 95%: {lar_95:,.0f} тыс. BYN")
+print(f"LaR 99%: {lar_99:,.0f} тыс. BYN")
+print(f"Количество случаев дефицита: {deficit_count}")
+print(f"Вероятность дефицита: {prob_deficit:.2f}%")
+
+
+# ============================================================
+# 3. ПОРОГОВЫЙ АНАЛИЗ
+# ============================================================
+
+print("\n--- ПОРОГОВЫЙ АНАЛИЗ ---")
+
+# Количество симуляций для поиска порога
+threshold_simulations = 20000
+
+# Отдельный генератор для формирования фиксированных
+# случайных чисел порогового анализа
+rng_threshold = np.random.default_rng(123)
+
+# Фиксированные равномерные случайные числа
+# Они будут использоваться при всех значениях коэффициента k
+u_corp_curr = rng_threshold.uniform(
+    0.000001, 0.999999, threshold_simulations
+)
+
+u_corp_time = rng_threshold.uniform(
+    0.000001, 0.999999, threshold_simulations
+)
+
+u_retail_curr = rng_threshold.uniform(
+    0.000001, 0.999999, threshold_simulations
+)
+
+u_retail_time = rng_threshold.uniform(
+    0.000001, 0.999999, threshold_simulations
+)
+
+# Фиксированные случайные значения для нормального потока
+z_op_flow = rng_threshold.standard_normal(threshold_simulations)
+
+
+def calc_prob_deficit(k):
+    """
+    Расчет вероятности дефицита при заданном
+    коэффициенте стрессового воздействия k.
+    """
+
+    # Новые средние доли оттока
+    m_c = min(k * m_corp_curr, 0.99)
+    m_tc = min(k * m_corp_time, 0.99)
+    m_r = min(k * m_retail_curr, 0.99)
+    m_tr = min(k * m_retail_time, 0.99)
+
+    # Параметры Beta-распределений
+    a_c = m_c * phi
+    b_c = (1 - m_c) * phi
+
+    a_tc = m_tc * phi
+    b_tc = (1 - m_tc) * phi
+
+    a_r = m_r * phi
+    b_r = (1 - m_r) * phi
+
+    a_tr = m_tr * phi
+    b_tr = (1 - m_tr) * phi
+
+    # Преобразование фиксированных равномерных
+    # случайных чисел в Beta-распределения
+    out_c = dep_corp_curr * betaincinv(
+        a_c, b_c, u_corp_curr
+    )
+
+    out_tc = dep_corp_time * betaincinv(
+        a_tc, b_tc, u_corp_time
+    )
+
+    out_r = dep_retail_curr * betaincinv(
+        a_r, b_r, u_retail_curr
+    )
+
+    out_tr = dep_retail_time * betaincinv(
+        a_tr, b_tr, u_retail_time
+    )
+
+    # Общий отток депозитов
+    total_out = out_c + out_tc + out_r + out_tr
+
+    # Денежный поток
+    op_flow = (
+        mean_op_flow_monthly
+        + std_op_flow_monthly * z_op_flow
+    )
+
+    # Конечный остаток ликвидности
+    sim_final = (
+        initial_liquidity_buffer
+        + op_flow
+        - total_out
+    )
+
+    return np.mean(sim_final < 0) * 100
+
+
+# Сетка значений коэффициента k
+k_values = np.linspace(0.1, 3.95, 120)
+
+# Расчет вероятности дефицита для каждого значения k
+probabilities = np.array([
+    calc_prob_deficit(k) for k in k_values
+])
+
+# Поиск первого значения, при котором вероятность
+# дефицита достигает или превышает 5%
+target_probability = 5.0
+
+crossing_indices = np.where(
+    probabilities >= target_probability
+)[0]
+
+if len(crossing_indices) == 0:
+    k_threshold = None
+    threshold_outflow_pct = None
+
+    print(
+        "На заданном интервале коэффициента k "
+        "вероятность дефицита не достигла 5%."
+    )
+
+else:
+    index = crossing_indices[0]
+
+    if index == 0:
+        k_threshold = k_values[0]
+
+    else:
+        # Линейная интерполяция между соседними точками
+        k1 = k_values[index - 1]
+        k2 = k_values[index]
+
+        p1 = probabilities[index - 1]
+        p2 = probabilities[index]
+
+        if p2 == p1:
+            k_threshold = k2
+        else:
+            k_threshold = (
+                k1
+                + (target_probability - p1)
+                * (k2 - k1) / (p2 - p1)
+            )
+
+    # Средневзвешенная доля оттока в базовом сценарии
+    base_weighted_outflow = (
+        w_corp_curr * m_corp_curr
+        + w_corp_time * m_corp_time
+        + w_retail_curr * m_retail_curr
+        + w_retail_time * m_retail_time
+    )
+
+    # Пороговая средневзвешенная доля оттока
+    threshold_outflow_pct = (
+        base_weighted_outflow * k_threshold * 100
+    )
+
+    print(f"Пороговый коэффициент k: {k_threshold:.3f}")
+    print(
+        "Пороговый средний отток по портфелю: "
+        f"{threshold_outflow_pct:.2f}%"
+    )
+
+    print(
+        "Оценка вероятности дефицита в найденной точке: "
+        f"{calc_prob_deficit(k_threshold):.2f}%"
+    )
+
+
+# ============================================================
+# 4. КРИЗИСНЫЙ СЦЕНАРИЙ
+# ============================================================
+
+print("\n--- КРИЗИСНЫЙ СЦЕНАРИЙ ---")
+
+rng_crisis = np.random.default_rng(456)
+
+crisis_simulations = 30000
+
+# Средние доли оттока в кризисном сценарии
+# Юридические лица: текущие счета
+crisis_out_corp_curr = (
+    dep_corp_curr
+    * rng_crisis.beta(6, 4, crisis_simulations)
+)
+
+# Юридические лица: срочные депозиты
+crisis_out_corp_time = (
+    dep_corp_time
+    * rng_crisis.beta(3, 27, crisis_simulations)
+)
+
+# Физические лица: текущие счета
+crisis_out_retail_curr = (
+    dep_retail_curr
+    * rng_crisis.beta(3, 7, crisis_simulations)
+)
+
+# Физические лица: срочные вклады
+crisis_out_retail_time = (
+    dep_retail_time
+    * rng_crisis.beta(3, 27, crisis_simulations)
+)
+
+# Общий отток в кризисном сценарии
+crisis_total_outflow = (
+    crisis_out_corp_curr
+    + crisis_out_corp_time
+    + crisis_out_retail_curr
+    + crisis_out_retail_time
+)
+
+# Снижение среднего денежного потока на 20%
+crisis_op_flow = rng_crisis.normal(
+    mean_op_flow_monthly * 0.8,
+    std_op_flow_monthly,
+    crisis_simulations
+)
+
+# Конечный остаток ликвидности в кризисе
+crisis_liquidity = (
+    initial_liquidity_buffer
+    + crisis_op_flow
+    - crisis_total_outflow
+)
+
+crisis_mean_outflow = np.mean(crisis_total_outflow)
+crisis_mean_liquidity = np.mean(crisis_liquidity)
+
+crisis_deficit_count = np.sum(crisis_liquidity < 0)
+crisis_prob_deficit = np.mean(crisis_liquidity < 0) * 100
+
+print(
+    f"Средний отток: {crisis_mean_outflow:,.0f} тыс. BYN"
+)
+
+print(
+    f"Средний остаток ликвидности: "
+    f"{crisis_mean_liquidity:,.0f} тыс. BYN"
+)
+
+print(
+    f"Количество случаев дефицита: {crisis_deficit_count}"
+)
+
+print(
+    f"Вероятность дефицита: {crisis_prob_deficit:.2f}%"
+)
+
+
+# ============================================================
+# 5. СРАВНЕНИЕ СЦЕНАРИЕВ
+# ============================================================
+
+print("\n--- СРАВНЕНИЕ СЦЕНАРИЕВ ---")
+
+print(
+    f"{'Показатель':<35}"
+    f"{'Базовый':>15}"
+    f"{'Кризисный':>15}"
+)
+
+print("-" * 65)
+
+print(
+    f"{'Средний отток, тыс. BYN':<35}"
+    f"{mean_outflow:>15,.0f}"
+    f"{crisis_mean_outflow:>15,.0f}"
+)
+
+print(
+    f"{'Средний остаток, тыс. BYN':<35}"
+    f"{mean_liquidity:>15,.0f}"
+    f"{crisis_mean_liquidity:>15,.0f}"
+)
+
+print(
+    f"{'Вероятность дефицита, %':<35}"
+    f"{prob_deficit:>15.2f}"
+    f"{crisis_prob_deficit:>15.2f}"
+)
+
+
+# ============================================================
+# 6. ГРАФИК РАСПРЕДЕЛЕНИЯ ЛИКВИДНОСТИ
+# ============================================================
+
+plt.figure(figsize=(10, 5))
+
+plt.hist(
+    final_liquidity,
+    bins=50,
+    edgecolor="black",
+    alpha=0.7
+)
+
+plt.axvline(
+    0,
+    color="red",
+    linestyle="--",
+    linewidth=2,
+    label="Нулевой остаток ликвидности"
+)
+
+plt.axvline(
+    lar_95,
+    color="orange",
+    linestyle=":",
+    linewidth=2,
+    label=f"LaR 95% = {lar_95:,.0f}"
+)
+
+plt.axvline(
+    lar_99,
+    color="purple",
+    linestyle=":",
+    linewidth=2,
+    label=f"LaR 99% = {lar_99:,.0f}"
+)
+
+plt.title("Распределение конечного остатка ликвидности")
+plt.xlabel("Остаток ликвидности, тыс. BYN")
+plt.ylabel("Количество симуляций")
+plt.legend()
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================
+# 7. ГРАФИК ПОРОГОВОГО АНАЛИЗА
+# ============================================================
+
+# Перевод коэффициента k в средневзвешенную долю оттока
+x_axis_pct = (
+    base_weighted_outflow * k_values * 100
+)
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(
+    x_axis_pct,
+    probabilities,
+    marker="o",
+    markersize=3,
+    linewidth=2,
+    label="Вероятность дефицита"
+)
+
+plt.axhline(
+    5,
+    color="gray",
+    linestyle="--",
+    label="Пороговая вероятность 5%"
+)
+
+if k_threshold is not None:
+    plt.axvline(
+        threshold_outflow_pct,
+        color="red",
+        linestyle=":",
+        linewidth=2,
+        label=f"Пороговый отток: {threshold_outflow_pct:.2f}%"
+    )
+
+plt.title("Зависимость вероятности дефицита от уровня оттока")
+plt.xlabel("Средневзвешенная доля оттока депозитов, %")
+plt.ylabel("Вероятность дефицита, %")
+plt.legend()
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================
+# 8. ГРАФИК СРАВНЕНИЯ БАЗОВОГО И КРИЗИСНОГО СЦЕНАРИЕВ
+# ============================================================
+
+scenario_names = ["Базовый сценарий", "Кризисный сценарий"]
+
+scenario_probabilities = [
+    prob_deficit,
+    crisis_prob_deficit
+]
+
+plt.figure(figsize=(8, 5))
+
+bars = plt.bar(
+    scenario_names,
+    scenario_probabilities,
+    edgecolor="black",
+    alpha=0.75
+)
+
+plt.ylabel("Вероятность дефицита, %")
+plt.title("Сравнение вероятности дефицита ликвидности")
+
+for bar, value in zip(bars, scenario_probabilities):
+    plt.text(
+        bar.get_x() + bar.get_width() / 2,
+        bar.get_height(),
+        f"{value:.2f}%",
+        ha="center",
+        va="bottom"
+    )
+
+plt.grid(axis="y", alpha=0.3)
+plt.tight_layout()
+plt.show()
